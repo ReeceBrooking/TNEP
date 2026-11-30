@@ -408,7 +408,7 @@ def test_configs_are_independent():
                 # polarisability kernel-group knobs of the linear fit
                 "gap_lambda_shear", "gap_cross_channels",
                 "gap_site_models", "gap_model_delta", "gap_site_channels",
-                "gap_site_lmax", "gap_cross_lmax", "dipole_unit_vector"}
+                "gap_site_lmax", "gap_cross_lmax", "dipole_unit_vector", "gap_bond_rcut"}
     missing = (set(GAPconfig.__annotations__)
                - set(TNEPconfig.__annotations__) - gap_only)
     assert not missing, missing
@@ -697,3 +697,48 @@ def test_unit_vector_geometry_used_by_fit_and_predict():
     assert np.abs(unit.train_pred - plain.train_pred).max() > 1e-3                                       # and the flag acts
 
 
+
+
+@pytest.mark.parametrize("kw", [
+    {},                                                                  # soap, screened, no pair columns
+    dict(**CHEB_PAIRS, gap_site_models=["soap", "2b"], gap_model_delta={"soap": 1.0, "2b": 0.1},
+         gap_cross_channels=2, gap_extra_rcut=4.5, dipole_unit_vector=True),
+    dict(**POL_KW, gap_site_models=["3b", "soap"], gap_cross_channels=2, gap_sparse_per_species=6),
+], ids=["soap", "soap+2b+extra", "pol-3b+soap"])
+def test_gap_model_text_roundtrip(tmp_path, kw):
+    """model_io.save_gap_model → load_gap_model reproduces predict, and the files
+    follow the TurboGAP layout (sparseX one value per line, K alphas per line)."""
+    from model_io import load_gap_model, save_gap_model
+    with _chdir(tmp_path):
+        m = gap_dipole.fit_gap_dipole(_cfg(**kw))
+        save_gap_model(m, "run/gap_files/w.gap")
+    frames = read(WATER_XYZ, index="3:5")
+    m2 = load_gap_model(str(tmp_path / "run/gap_files/w.gap"))
+    np.testing.assert_allclose(gap_dipole._predict_numpy(m2, frames), gap_dipole._predict_numpy(m, frames),
+                               rtol=1e-9, atol=1e-12)
+    assert m2.cfg.gap_site_models == m.cfg.gap_site_models
+    name = m.cfg.gap_site_models[0]
+    Dm, a = m.site_sparse[name][0], m.site_alpha[name][0]
+    gf = tmp_path / "run/gap_files"
+    assert len(open(gf / f"w_sparseX_{name}_O.dat").read().split("\n")) - 1 == Dm.size
+    assert np.loadtxt(gf / f"w_alphas_{name}_O.dat", ndmin=2).shape == (len(Dm), a.size // len(Dm))
+
+
+def test_bond_site_model_fit_predict_save_load(tmp_path, monkeypatch):
+    """Two-ended bond model: predict reproduces the fit's own Φα, one α block per bond type
+    (centre × neighbour species under pair columns), and the .gap files round-trip."""
+    from model_io import save_gap_model, load_gap_model
+    monkeypatch.chdir(tmp_path)
+    for mode, K in ((1, 1), (2, 2)):
+        cfg = _cfg(**CHEB_PAIRS, target_mode=mode, gap_site_models=["soap", "bond"], gap_bond_rcut=4.5,
+                   gap_sparse_per_species={"soap": 5, "bond": 7}, gap_sigma=1e-2)
+        m = gap_dipole.fit_gap_dipole(cfg)
+        T = cfg.num_types
+        assert [a.size for a in m.site_alpha["bond"]] == [7 * K] * (T * T)
+        frames = read(WATER_XYZ, index=":")
+        frames = [frames[k] for k in cfg.indices]
+        P = gap_dipole._predict_numpy(m, frames)
+        assert np.allclose(P, m.train_pred, atol=1e-8)
+        save_gap_model(m, str(tmp_path / f"g{mode}" / "gap_files" / "m.gap"))
+        m2 = load_gap_model(str(tmp_path / f"g{mode}" / "gap_files" / "m.gap"))
+        assert np.allclose(gap_dipole._predict_numpy(m2, frames), P, atol=1e-6 * np.abs(P).max())

@@ -131,7 +131,12 @@ class GAPconfig:
     # angular kernel (gap_cross_lmax) — the only way 3b keeps an uncontracted bond vector.
     gap_site_models: list[str] = ["soap"]
     # Relative amplitude δ per site model (× gap_delta_soap); keys must cover gap_site_models.
-    gap_model_delta: dict = {"soap": 1.0, "2b": 1.0, "3b": 1.0}
+    gap_model_delta: dict = {"soap": 1.0, "2b": 1.0, "3b": 1.0, "bond": 1.0}
+    # "bond" site model (gap_models.bond_entities): one kernel entity per ordered pair
+    # within gap_bond_rcut, kernel = bond descriptor × SOAP_i × SOAP_j (two-ended),
+    # geometry f_c(r)·d_ij (dipole) or f_c·{I, ûû − I/3} (polarisability). Long cutoff
+    # (5.5–6.5 Å) at ~500 sparse points per species pair; needs a multi-channel radial.
+    gap_bond_rcut: float = 6.5
     # Radial channels C and Legendre order L of the 2b/3b DESCRIPTORS (the
     # readout channels stay dipole_channels). Width: 2b T·C, 3b T(T+1)/2·C²·(L+1).
     gap_site_channels: int = 6

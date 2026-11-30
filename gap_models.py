@@ -46,10 +46,10 @@ def legendre(cos: np.ndarray, lmax: int) -> np.ndarray:
     return np.stack(P[:lmax + 1], axis=-1)
 
 
-def _site_pairs(atoms: Atoms, cfg: GAPconfig, C: int):
-    """(i, j, d [P,3], R [P,C]) over image pairs within the readout cutoff, R = the readout's
-    radial family for C channels (data._radial_weights)."""
-    rc = resolved_dipole_rc(cfg)
+def _site_pairs(atoms: Atoms, cfg: GAPconfig, C: int, rc: float | None = None):
+    """(i, j, d [P,3], R [P,C]) over image pairs within the readout cutoff (or rc), R = the
+    readout's radial family for C channels (data._radial_weights)."""
+    rc = resolved_dipole_rc(cfg) if rc is None else rc
     i, j, D = tnep_data._neighbor_pairs(atoms, rc)
     keep = i != j
     i, j, d = i[keep], j[keep], -D[keep].astype(np.float64)
@@ -86,12 +86,12 @@ def _triplets(i):
     return order, np.concatenate(P), np.concatenate(K)
 
 
-def _angular_triplets(atoms: Atoms, cfg: GAPconfig, C: int, L: int):
+def _angular_triplets(atoms: Atoms, cfg: GAPconfig, C: int, L: int, rc: float | None = None):
     """Site pairs → triplets → Legendre of the bond angle. Returns (i, j, d, R, P, K,
     Pl, starts, ends): pair list sorted by centre, triplet indices P/K into it,
     Pl = P_0..P_L(cos θ) [Q, L+1], centre segments [starts[c], ends[c]) of P/K
     (centres with < 2 neighbours have no segment)."""
-    i, j, d, R = _site_pairs(atoms, cfg, C)
+    i, j, d, R = _site_pairs(atoms, cfg, C, rc)
     order, P, K = _triplets(i)
     i, j, d, R = i[order], j[order], d[order], R[order]
     r = np.linalg.norm(d, axis=1)
@@ -169,3 +169,41 @@ def angular_cross_vector(atoms: Atoms, ti: np.ndarray, cfg: GAPconfig) -> np.nda
     for s, e in zip(starts, ends):                                        # per-centre segmented reduction
         out[i[P[s]]] = dP[s:e].T @ wl[s:e]
     return out
+
+
+BOND_CHANNELS, BOND_LMAX = 4, 2     # bond descriptor resolution (the tested values)
+
+
+class Rows:
+    """Rows arr[idx] without materialising them (the SOAP vector of a bond's end atom)."""
+    def __init__(self, arr, idx): self.arr, self.idx = arr, idx
+    def __getitem__(self, sel): return self.arr[self.idx[sel]]
+
+
+def bond_entities(atoms: Atoms, ti: np.ndarray, soap: np.ndarray, cfg: GAPconfig):
+    """The "bond" site model: one entity per ordered pair (i, j) within gap_bond_rcut.
+    Returns (descriptors, types [P], geometry [P, D, K]).
+
+    descriptors = (b̂_ij, SOAP_i, SOAP_j): their kernels MULTIPLY (two-ended bond kernel)
+        k(ij, m) = (b̂_ij·b̂_m)^ξ (q̂_i·q̂_m^i)^ξ (q̂_j·q̂_m^j)^ξ,
+        b_ij[a, (b,t′), l] = R_a(r_ij) · Σ_{k≠j} R_b(r_ik) P_l(cos θ_jik)   (unit rows)
+    types: centre species (× neighbour species under pair columns), one sparse set each.
+    geometry: f_c(r_ij)·d_ij (dipole, K = 1); f_c·{I, û û − I/3} Voigt (polarisability, K = 2)."""
+    rc, C, L, T = float(cfg.gap_bond_rcut), BOND_CHANNELS, BOND_LMAX, int(cfg.num_types)
+    pair, ti = pair_columns(cfg), np.asarray(ti)
+    i, j, d, R, P, K, Pl, _, _ = _angular_triplets(atoms, cfg, C, L, rc)
+    w = (_species_resolved(R, ti[j], T, pair)[K][:, :, None] * Pl[:, None, :]).reshape(len(P), -1)
+    A = np.zeros((len(i), w.shape[1]))
+    if len(P):                                                            # P is sorted: segment sums per bond
+        s = np.flatnonzero(np.r_[True, P[1:] != P[:-1]]); A[P[s]] = np.add.reduceat(w, s)
+    b = _normalise((R[:, :, None] * A[:, None, :]).reshape(len(i), -1)).astype(np.float32)
+    r = np.linalg.norm(d, axis=1); fc = ((1.0 + np.cos(np.pi * r / rc)) / 2.0) ** 2
+    if int(cfg.target_mode) == 2:
+        u = d / r[:, None]
+        tl = np.stack([u[:, 0] ** 2 - 1 / 3, u[:, 1] ** 2 - 1 / 3, u[:, 2] ** 2 - 1 / 3,
+                       u[:, 0] * u[:, 1], u[:, 1] * u[:, 2], u[:, 2] * u[:, 0]], 1)
+        iso = np.broadcast_to(np.array([1.0, 1, 1, 0, 0, 0]), tl.shape)
+        geo = fc[:, None, None] * np.stack([iso, tl], -1)
+    else:
+        geo = (fc[:, None] * d)[:, :, None]
+    return (b, Rows(soap, i), Rows(soap, j)), ti[i] * (T if pair else 1) + (ti[j] if pair else 0), geo
