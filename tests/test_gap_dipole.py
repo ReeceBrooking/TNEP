@@ -23,30 +23,19 @@ WATER_XYZ = os.path.join(ROOT, "datasets", "train_waterbulk.xyz")
 
 
 def _cfg(**kw):
+    """Small pinned config: every field the fit reads is set here, so a working-tree
+    default edit cannot change the kernel under this suite."""
     cfg = GAPconfig()
     cfg.data_path = WATER_XYZ
     cfg.test_data_path = None
     cfg.target_mode = 1
-    cfg.scale_targets = False
     cfg.convert_dipole_to_eangstrom = False
     cfg.dipole_units = "e*bohr"
-    cfg.rcut_hard = 3.5
-    cfg.rcut_soft = 3.0
     cfg.seed = 7
     cfg.total_N = 6
-    # Pin ALL readout fields so working-tree experiment defaults never leak.
-    cfg.dipole_readout = "neighbor"
-    cfg.dipole_channels = 1
-    cfg.dipole_radial = "screened"
-    cfg.dipole_zeta = -2.0
+    cfg.dipole_channels = 3
     cfg.dipole_cutoff = None                     # resolves to "cosine2"
-    cfg.dipole_species_pairs = "off"
-    cfg.dipole_gauss_sigma_scale = 1.0
-    cfg.dipole_unit_vector = False               # the identity tests hand-build d-geometry columns; û is tested explicitly
-    # Descriptor geometry and compression are GAPconfig knobs the user tunes
-    # in the working tree (alpha_max, l_max, compress_mode, sigmas, cutoffs);
-    # pin them so a live default cannot change dim_q or the kernel under this
-    # suite. Same reason the dipole_* fields above are pinned.
+    cfg.dipole_species_pairs = "ordered"
     cfg.alpha_max = 4
     cfg.l_max = 4
     cfg.compress_mode = "trivial"
@@ -55,12 +44,20 @@ def _cfg(**kw):
     cfg.rcut_hard, cfg.rcut_soft = 3.5, 3.0
     cfg.gap_delta_soap = 1.0
     cfg.gap_sparse_per_species = 40
+    cfg.gap_sparse_method = "cur"
     cfg.gap_kernel_power = 2
     cfg.gap_sigma = 1e-3
     cfg.gap_sparse_jitter = 1e-10
     for k, v in kw.items():
         setattr(cfg, k, v)
     return cfg
+
+
+def _radial(r, rc, C):
+    """Hand-rolled warped Chebyshev × cosine² cutoff, [P, C] (C ≤ 3)."""
+    x = 2.0 * (r / rc - 1.0) ** 2 - 1.0
+    fc = ((1.0 + np.cos(np.pi * r / rc)) / 2.0) ** 2
+    return np.stack([np.ones_like(x), x, 2 * x * x - 1], 1)[:, :C] * fc[:, None]
 
 
 @contextlib.contextmanager
@@ -79,44 +76,10 @@ def fitted(tmp_path_factory):
         return gap_dipole.fit_gap_dipole(_cfg())
 
 
-# ── identity: predict() vs hand-rolled per-atom loop ───────────────────────
+# ── identity: predict() vs hand-rolled per-atom loop (pair columns) ────────
 
-def test_predict_identity(fitted):
+def test_pair_identity(fitted):
     m = fitted
-    at = read(WATER_XYZ, index="10")
-    mu = gap_dipole.predict(m, [at])[0]
-    ti = np.array([m.cfg.types.index(int(z)) for z in at.numbers])
-    D = np.asarray(m.builder.build_descriptors(
-        [at], calc_gradients=False)[0][0], dtype=np.float64)
-    rc, zeta = float(m.cfg.rcut_hard), float(m.cfg.dipole_zeta)
-    i, j, Dv = neighbor_list("ijD", at, rc)
-    keep = i != j
-    i, d = i[keep], -Dv[keep].astype(np.float64)    # d = r_i − r_j
-    r = np.linalg.norm(d, axis=1)
-    w = r ** (zeta - 1.0) * ((1.0 + np.cos(np.pi * r / rc)) / 2.0) ** 2
-    v = np.zeros((len(at), 3))
-    np.add.at(v, i, w[:, None] * d)
-    mu_ref = np.zeros(3)
-    for a in range(len(at)):
-        s = sum(m.alpha[ti[a]][k]
-                * float(D[a] @ m.sparse_desc[ti[a]][k]) ** m.xi
-                for k in range(len(m.alpha[ti[a]])))
-        mu_ref += s * v[a]
-    assert np.allclose(mu, mu_ref, atol=1e-6 * max(np.linalg.norm(mu), 1.0))
-
-
-# ── chebyshev multi-channel + pair columns: predict() vs hand-rolled ───────
-
-CHEB_PAIRS = dict(dipole_radial="chebyshev", dipole_cutoff="cosine2",
-                  dipole_channels=3, dipole_species_pairs="ordered")
-GAUSS_PAIRS = dict(dipole_radial="gaussian", dipole_cutoff="cosine2",
-                   dipole_channels=3, dipole_species_pairs="ordered",
-                   dipole_gauss_sigma_scale=0.5)
-
-
-def test_chebyshev_pair_identity(tmp_path):
-    with _chdir(tmp_path):
-        m = gap_dipole.fit_gap_dipole(_cfg(**CHEB_PAIRS))
     at = read(WATER_XYZ, index="10")
     mu = gap_dipole.predict(m, [at])[0]
     ti = np.array([m.cfg.types.index(int(z)) for z in at.numbers])
@@ -125,15 +88,13 @@ def test_chebyshev_pair_identity(tmp_path):
     C, T, rc = 3, len(m.cfg.types), float(m.cfg.rcut_hard)
     i, j, Dv = neighbor_list("ijD", at, rc)
     keep = i != j
-    i, j, d = i[keep], j[keep], -Dv[keep].astype(np.float64)  # d = r_i − r_j
+    i, j, d = i[keep], j[keep], Dv[keep].astype(np.float64)   # d = r_j − r_i
     r = np.linalg.norm(d, axis=1)
-    fc = ((1.0 + np.cos(np.pi * r / rc)) / 2.0) ** 2
-    # own Chebyshev: T_n(x) = cos(n·arccos x), x = 2r/rc − 1 ∈ [−1, 1)
-    Tn = np.cos(np.arange(C)[None, :] * np.arccos(2.0 * r / rc - 1.0)[:, None])
-    v = np.zeros((len(at), 3, C, T))                 # per-(n, t′) accumulation
+    R = _radial(r, rc, C)
+    v = np.zeros((len(at), 3, C, T))                 # per-(n, t′) accumulation of R_n·û
     for p in range(len(i)):
         for n in range(C):
-            v[i[p], :, n, ti[j[p]]] += Tn[p, n] * fc[p] * d[p]
+            v[i[p], :, n, ti[j[p]]] += R[p, n] * d[p] / r[p]
     mu_ref = np.zeros(3)
     for a in range(len(at)):
         t = ti[a]
@@ -148,9 +109,8 @@ def test_chebyshev_pair_identity(tmp_path):
 
 # ── exactness from a KNOWN α: μ = Φα* recovered at λ → 0 ───────────────────
 
-@pytest.mark.parametrize("overrides", [{}, CHEB_PAIRS, GAUSS_PAIRS],
-                         ids=["screened_off", "chebyshev_pairs",
-                              "gaussian_pairs"])
+@pytest.mark.parametrize("overrides", [{}, dict(dipole_species_pairs="off", dipole_cutoff="cosine")],
+                         ids=["pairs", "no_pairs_cosine"])
 def test_exact_recovery_known_alpha(tmp_path, overrides):
     frames = read(WATER_XYZ, index="0:6")
     for f in frames:
@@ -238,59 +198,13 @@ def test_determinism(tmp_path):
         assert np.array_equal(a1, a2)
 
 
-# ── multi-scale second cutoff ──────────────────────────────────────────────
-
-def test_multiscale_exact_recovery_known_alpha(tmp_path):
-    """Pins the two-scale Φ assembly: a known α (both scale blocks) is
-    recovered exactly at λ → 0."""
-    frames = read(WATER_XYZ, index="0:6")
-    for f in frames:
-        f.calc = None
-        f.info["dipole"] = np.zeros(3)
-    p0 = str(tmp_path / "zeros.xyz")
-    write(p0, frames)
-    kw = dict(total_N=None, gap_sparse_per_species=8, gap_sigma=1e-7,
-              gap_extra_rcut=4.5, **CHEB_PAIRS)
-    with _chdir(tmp_path):
-        base = gap_dipole.fit_gap_dipole(_cfg(data_path=p0, **kw))
-    assert base.builder2 is not None and base.alpha2 is not None
-    rng = np.random.default_rng(0)
-    star = replace(base,
-                   site_alpha={**base.site_alpha, "soap": [rng.normal(size=len(a)) for a in base.alpha]},
-                   alpha2=[rng.normal(size=len(a)) for a in base.alpha2])
-    mu_star = gap_dipole.predict(star, frames)      # μ = Φα* by construction
-    for f, mu in zip(frames, mu_star):
-        f.info["dipole"] = mu
-    p1 = str(tmp_path / "synth.xyz")
-    write(p1, frames)
-    with _chdir(tmp_path):                          # same seed → same FPS/Φ
-        refit = gap_dipole.fit_gap_dipole(_cfg(data_path=p1, **kw))
-    assert np.allclose(gap_dipole.predict(refit, frames), mu_star,
-                       atol=1e-8 * max(np.abs(mu_star).max(), 1.0))
-
-
-def test_multiscale_off_by_default(tmp_path):
-    """gap_extra_rcut=None: no second scale is built. (The estimator itself is
-    pinned by test_fit_is_gap_fit_sparse_gp, not by a frozen hash of α — a
-    hash breaks on every legitimate last-bit change of the solve.)"""
-    with _chdir(tmp_path):
-        m = gap_dipole.fit_gap_dipole(_cfg())
-    assert m.builder2 is None and m.sparse_desc2 is None and m.alpha2 is None
-
-
 # ── config validation ──────────────────────────────────────────────────────
 
 @pytest.mark.parametrize("kw,msg", [
-    (dict(scale_targets=True), "scale_targets"),
-    (dict(dipole_channels=4), "dipole_channels"),   # screened ⇒ C == 1
     (dict(dipole_channels=0), "dipole_channels"),
-    (dict(dipole_readout="tnep"), "dipole_readout"),
     (dict(target_mode=0), "target_mode"),
     (dict(gap_kernel_power=0), "gap_kernel_power"),
     (dict(gap_kernel_power=[2]), "gap_kernel_power"),
-    (dict(gap_extra_rcut=-1.0), "gap_extra_rcut"),
-    # frozen on the class; this pins the guard against instance mutation
-    (dict(nep_descriptor="concat"), "nep_descriptor"),
 ])
 def test_validation_raises(kw, msg):
     cfg = _cfg(data_path="/nonexistent.xyz", **kw)  # raise happens FIRST
@@ -298,16 +212,10 @@ def test_validation_raises(kw, msg):
         gap_dipole.fit_gap_dipole(cfg)
 
 
-def test_extra_rcut_below_rcut_hard_warns():
-    with pytest.warns(UserWarning, match="gap_extra_rcut"):
-        gap_dipole._validate(_cfg(gap_extra_rcut=3.0))  # ≤ rcut_hard=3.5
-
-
 @pytest.mark.parametrize("kw", [
     dict(dipole_species_pairs=False),               # legacy bool "off"
-    dict(dipole_radial="chebyshev", dipole_channels=4),
-    dict(dipole_cutoff="cosine2"),
-    dict(dipole_species_pairs="ordered"),
+    dict(dipole_channels=4),
+    dict(dipole_cutoff="cosine"),
     dict(dipole_species_pairs="symmetric"),
 ])
 def test_validation_accepts(kw):
@@ -323,16 +231,14 @@ def test_run_record(tmp_path):
         assert len(records) == 1 and records[0].startswith("gap_M10_x2_")
         with open(os.path.join("GAP", records[0])) as fh:
             rec = json.load(fh)
-    assert rec["config"]["dipole_radial"] == "screened"
     assert rec["config"]["gap_sigma"] == 1e-3 and rec["gap"]["sigma"] == 1e-3
     assert rec["gap"]["sparse_jitter"] == 1e-10
     assert rec["gap"]["sparse_per_species"] == 10
     assert set(rec["gap"]["M_per_species"]["soap"]) == {"8", "1"}
-    assert rec["gap"]["radial"] == "screened"
     assert rec["gap"]["cutoff"] == "cosine2"
-    assert rec["gap"]["channels"] == 1
-    assert rec["gap"]["pair_columns"] is False
-    assert rec["gap"]["n_columns"] == sum(rec["gap"]["M_per_species"]["soap"].values())
+    assert rec["gap"]["channels"] == 3
+    assert rec["gap"]["pair_columns"] is True
+    assert rec["gap"]["n_columns"] == 3 * 2 * sum(rec["gap"]["M_per_species"]["soap"].values())
     for key in ("train_rmse", "train_r2", "fit_seconds"):
         assert key in rec["metrics"]
 
@@ -345,7 +251,7 @@ def test_fit_is_gap_fit_sparse_gp(tmp_path):
     Production solves the same minimiser in whitened coefficients through the
     dual; the augmented route lives here as the oracle."""
     with _chdir(tmp_path):
-        model = gap_dipole.fit_gap_dipole(_cfg(**CHEB_PAIRS))
+        model = gap_dipole.fit_gap_dipole(_cfg())
     cfg = model.cfg
     dataset = read(cfg.data_path, index=":")
     dataset = [dataset[k] for k in cfg.indices]
@@ -379,45 +285,6 @@ def test_fit_is_gap_fit_sparse_gp(tmp_path):
     assert obj(alpha_fit) == pytest.approx(obj(alpha_aug), rel=1e-6)
 
 
-def test_gap_rejects_non_neighbor_readout():
-    # The convex fit needs μ linear in the site scalars, which only the
-    # neighbour readout gives, so GAP mode must refuse every other readout.
-    with pytest.raises(ValueError, match="dipole_readout"):
-        gap_dipole._validate(_cfg(dipole_readout="tnep"))
-
-
-# ── the split: GAPconfig and TNEPconfig are independent classes ────────────
-
-def test_configs_are_independent():
-    """GAPconfig carries no ANN-only field (so an ANN experiment cannot reach
-    the kernel fit), TNEPconfig still carries everything the ANN needs, and
-    neither is a subclass of the other — shared fields are duplicated."""
-    from TNEPconfig import TNEPconfig
-    ann_only = ("num_neurons", "activation", "optimizer", "pop_size",
-                "descriptor_mixing", "dipole_head")
-    for f in ann_only:
-        assert not hasattr(GAPconfig, f), f"GAPconfig must not carry {f}"
-        assert hasattr(TNEPconfig, f), f"TNEPconfig lost {f}"
-    # no inheritance in either direction, and no shared base but object
-    assert not issubclass(GAPconfig, TNEPconfig)
-    assert not issubclass(TNEPconfig, GAPconfig)
-    assert GAPconfig.__bases__ == (object,) == TNEPconfig.__bases__
-    # Every field GAPconfig declares also exists on TNEPconfig (duplicates,
-    # not renames), bar the GAP-only kernel-fit knobs below.
-    gap_only = {"gap_delta_soap", "gap_sigma", "gap_sparse_jitter",
-                # polarisability kernel-group knobs of the linear fit
-                "gap_lambda_shear", "gap_cross_channels",
-                "gap_site_models", "gap_model_delta", "gap_site_channels",
-                "gap_site_lmax", "gap_cross_lmax", "dipole_unit_vector", "gap_bond_rcut"}
-    missing = (set(GAPconfig.__annotations__)
-               - set(TNEPconfig.__annotations__) - gap_only)
-    assert not missing, missing
-    assert hasattr(GAPconfig, "gap_delta_soap") and not hasattr(TNEPconfig, "gap_delta_soap")
-    # ANN-input modes are frozen plain attributes, not fields
-    for f in ("nep_descriptor", "dipole_readout", "scale_targets", "dipole_rij_power"):
-        assert hasattr(GAPconfig, f) and f not in GAPconfig.__annotations__
-
-
 # ── polarisability (target_mode=2): rank-2 kernel, 6 Voigt rows per frame ──
 
 def test_pol_exact_recovery_known_alpha(tmp_path):
@@ -425,8 +292,7 @@ def test_pol_exact_recovery_known_alpha(tmp_path):
     for f in frames:
         f.calc = None
     kw = dict(total_N=None, gap_sparse_per_species=8, gap_sigma=1e-7,
-              target_mode=2, dipole_radial="chebyshev", dipole_channels=3,
-              dipole_cutoff="cosine2", dipole_species_pairs="symmetric")
+              target_mode=2, dipole_species_pairs="symmetric")
     p0 = str(tmp_path / "pol0.xyz")
     write(p0, frames)
     with _chdir(tmp_path):
@@ -444,21 +310,19 @@ def test_pol_exact_recovery_known_alpha(tmp_path):
     assert np.allclose(gap_dipole.predict(refit, frames), a_star,
                        atol=1e-8 * max(np.abs(a_star).max(), 1.0))
     # The design rows ARE the model's rank-2 kernel: Σ_i s_i W_i with
-    # W_i = Σ_j R_n Voigt(d⊗d) — check one frame against a hand-rolled sum.
+    # W_i = Σ_j R_n {I, ûû − I/3} — check one frame against a hand-rolled sum.
     at = frames[2]
     ti = np.array([refit.cfg.types.index(int(z)) for z in at.numbers])
     D = np.asarray(refit.builder.build_descriptors([at], calc_gradients=False)[0][0])
     rc, C = float(refit.cfg.rcut_hard), 3
     i, j, Dv = neighbor_list("ijD", at, rc)
     keep = i != j
-    i, j, d = i[keep], j[keep], -Dv[keep].astype(np.float64)
+    i, j, d = i[keep], j[keep], Dv[keep].astype(np.float64)
     r = np.linalg.norm(d, axis=1)
-    x = 2.0 * r / rc - 1.0
-    fc = ((1.0 + np.cos(np.pi * r / rc)) / 2.0) ** 2
-    R = np.stack([np.ones_like(x), x, 2 * x * x - 1], 1) * fc[:, None]  # [P, 3]
-    xx, yy, zz = d[:, 0] ** 2, d[:, 1] ** 2, d[:, 2] ** 2
-    voigt = np.stack([xx, yy, zz, d[:, 0] * d[:, 1], d[:, 1] * d[:, 2], d[:, 2] * d[:, 0]], 1)
-    iso = np.stack([r * r] * 3 + [0 * r] * 3, 1)
+    R = _radial(r, rc, C)                                # [P, 3]
+    u = d / r[:, None]
+    voigt = np.stack([u[:, 0] ** 2, u[:, 1] ** 2, u[:, 2] ** 2, u[:, 0] * u[:, 1], u[:, 1] * u[:, 2], u[:, 2] * u[:, 0]], 1)
+    iso = np.stack([np.ones_like(r)] * 3 + [0 * r] * 3, 1)
     geom = np.stack([iso, voigt - iso / 3.0], 2)         # [P, 6, 2] iso | traceless
     W = np.zeros((len(at), 6, 2 * C, 2))                 # [N, 6, 2C, T'] group-major
     np.add.at(W, (i, slice(None), slice(None), ti[j]),
@@ -474,13 +338,12 @@ def test_pol_exact_recovery_known_alpha(tmp_path):
 
 # ── polarisability kernel groups: cross sym(v⊗v) group, group δ, λ_shear ───
 
-POL_KW = dict(target_mode=2, dipole_radial="chebyshev", dipole_channels=3,
-              dipole_cutoff="cosine2", dipole_species_pairs="symmetric")
+POL_KW = dict(target_mode=2, dipole_species_pairs="symmetric")
 
 
 def test_pol_cross_group_identity_and_column_count(tmp_path):
     """_cross_group == hand-rolled sym(v^a⊗v^b) − tr/3 over channel pairs of the
-    species-resolved dipole kernel; the design gains K₁(K₁+1)/2 columns per
+    species-resolved unit-vector kernel; the design gains K₁(K₁+1)/2 columns per
     sparse point and the fit runs end to end with λ_shear set."""
     at = read(WATER_XYZ, index="4")
     cfg = _cfg(**POL_KW, gap_cross_channels=2, gap_lambda_shear=2.0)
@@ -490,13 +353,11 @@ def test_pol_cross_group_identity_and_column_count(tmp_path):
     rc, Cx, T = float(cfg.rcut_hard), 2, 2
     i, j, Dv = neighbor_list("ijD", at, rc)
     keep = i != j
-    i, j, d = i[keep], j[keep], -Dv[keep].astype(np.float64)
+    i, j, d = i[keep], j[keep], Dv[keep].astype(np.float64)
     r = np.linalg.norm(d, axis=1)
-    x = 2.0 * r / rc - 1.0
-    fc = ((1.0 + np.cos(np.pi * r / rc)) / 2.0) ** 2
-    R = np.stack([np.ones_like(x), x], 1) * fc[:, None]              # [P, C_x]
+    R = _radial(r, rc, Cx)                                            # [P, C_x]
     v = np.zeros((len(at), 3, Cx, T))
-    np.add.at(v, (i, slice(None), slice(None), ti[j]), d[:, :, None] * R[:, None, :])   # [P, 3, C_x]
+    np.add.at(v, (i, slice(None), slice(None), ti[j]), (d / r[:, None])[:, :, None] * R[:, None, :])   # [P, 3, C_x]
     v = v.reshape(len(at), 3, Cx * T)                                 # k = (a, t′), C-major
     K1 = Cx * T
     ref = []
@@ -536,47 +397,10 @@ def test_pol_group_validation_raises(kw, msg):
         gap_dipole._validate(_cfg(**kw))
 
 
-def test_dipole_cross_group_identity_and_fit(tmp_path):
-    """_cross_group_dipole == hand-rolled (Σ_j R_a d dᵀ)·(Σ_k R_b d_k) over the
-    species-resolved channel grid; the dipole design gains K₁² columns and the
-    fit/predict round trip runs."""
-    at = read(WATER_XYZ, index="7")
-    cfg = _cfg(**CHEB_PAIRS, gap_cross_channels=2)
-    cfg.types, cfg.num_types = [8, 1], 2
-    ti = np.array([cfg.types.index(int(z)) for z in at.numbers])
-    W = gap_dipole._cross_group_dipole(at, ti, cfg)                 # [N, 3, K₁²]
-    rc, Cx, T = float(cfg.rcut_hard), 2, 2
-    i, j, Dv = neighbor_list("ijD", at, rc)
-    keep = i != j
-    i, j, d = i[keep], j[keep], -Dv[keep].astype(np.float64)
-    r = np.linalg.norm(d, axis=1)
-    x = 2.0 * r / rc - 1.0
-    fc = ((1.0 + np.cos(np.pi * r / rc)) / 2.0) ** 2
-    R = np.stack([np.ones_like(x), x], 1) * fc[:, None]              # [P, C_x]
-    v = np.zeros((len(at), 3, Cx, T)); Tn = np.zeros((len(at), 3, 3, Cx, T))
-    np.add.at(v, (i, slice(None), slice(None), ti[j]), d[:, :, None] * R[:, None, :])
-    np.add.at(Tn, (i, slice(None), slice(None), slice(None), ti[j]),
-              np.einsum("pi,pj,pa->pija", d, d, R))
-    v = v.reshape(len(at), 3, Cx * T); Tn = Tn.reshape(len(at), 3, 3, Cx * T)
-    ref = np.einsum("nija,njb->niab", Tn, v).reshape(len(at), 3, -1)
-    assert W.shape == ref.shape == (len(at), 3, (Cx * T) ** 2)
-    assert np.allclose(W, ref, atol=2e-5 * np.abs(ref).max())        # float32 staging
-    assert gap_dipole._n_vcols(cfg) == 3 * T + (Cx * T) ** 2
-    assert gap_dipole._v_atoms(at, ti, cfg).shape[2] == gap_dipole._n_vcols(cfg)
-    with _chdir(tmp_path):
-        m = gap_dipole.fit_gap_dipole(_cfg(**CHEB_PAIRS, gap_cross_channels=2,
-                                           gap_sparse_per_species=6))
-    assert gap_dipole.predict(m, [at]).shape == (1, 3)
-
-
 # ── site models (gap_site_models) ───────────────────────────────────────────
 
-def test_site_model_fields_are_gap_only_and_validated():
-    from TNEPconfig import TNEPconfig
-    for f in ("gap_site_models", "gap_model_delta", "gap_site_channels", "gap_site_lmax",
-              "gap_cross_lmax"):
-        assert hasattr(GAPconfig, f) and not hasattr(TNEPconfig, f)
-    assert GAPconfig.gap_site_models == ["soap"]            # default = today's model
+def test_site_models_validated():
+    assert GAPconfig.gap_site_models == ["soap"]
     with pytest.raises(ValueError, match="gap_site_models"):
         gap_dipole._validate(_cfg(gap_site_models=["soap", "4b"]))
     with pytest.raises(ValueError, match="gap_site_models"):
@@ -588,12 +412,9 @@ def test_site_model_fields_are_gap_only_and_validated():
     with pytest.raises(ValueError, match="gap_cross_lmax"):
         gap_dipole._validate(_cfg(gap_site_models=["3b"], gap_cross_lmax=-1))
     with pytest.raises(ValueError, match="gap_cross_channels"):
-        gap_dipole._validate(_cfg(gap_site_models=["3b"], dipole_radial="chebyshev", dipole_channels=3))
-    with pytest.raises(ValueError, match="multi-channel radial"):
-        gap_dipole._validate(_cfg(gap_site_models=["2b"]))          # _cfg default radial is "screened"
-    gap_dipole._validate(_cfg(gap_site_models=["soap", "2b", "3b"], dipole_radial="chebyshev",
-                              dipole_channels=3, gap_cross_channels=2,
-                              gap_model_delta={"soap": 1.0, "2b": 0.5, "3b": 0.1}))
+        gap_dipole._validate(_cfg(gap_site_models=["3b"]))
+    gap_dipole._validate(_cfg(gap_site_models=["soap", "2b", "3b", "bond"], gap_cross_channels=2,
+                              gap_model_delta={"soap": 1.0, "2b": 0.5, "3b": 0.1, "bond": 0.3}))
 
 
 def test_phi_frame_accepts_per_scale_geometry_and_widths():
@@ -610,6 +431,8 @@ def test_phi_frame_accepts_per_scale_geometry_and_widths():
     two = gap_dipole._phi_frame([(D, sparse, v3, 1.0), (D, sparse, v3, 1.0)], ti, (2,))
     assert two.shape[1] == 2 * one.shape[1] and np.allclose(two[:, :one.shape[1]], one)
     assert np.allclose(two[:, one.shape[1]:], one)
+    none = gap_dipole._phi_frame([(D, sparse, v3, 1.0)], np.zeros(N, int), (2,))      # a frame without species 1
+    assert none.shape == one.shape and not none[:, one.shape[1] // 2:].any()
     mixed = gap_dipole._phi_frame([(D, sparse, v3, 1.0), (D, sparse, v7, 0.5)], ti, (2,))
     assert mixed.shape[1] == 6 * 4 + 6 * 7
     mixed1 = gap_dipole._phi_frame([(D, sparse, v3, 1.0), (D, sparse, v7, 1.0)], ti, (2,))
@@ -635,8 +458,7 @@ def test_phi_frame_accepts_per_scale_geometry_and_widths():
 
 # ── summed site models (soap / 2b / 3b) ─────────────────────────────────────
 
-POL_SITE = dict(target_mode=2, dipole_radial="chebyshev", dipole_channels=3,
-                dipole_cutoff="cosine2", dipole_species_pairs="symmetric",
+POL_SITE = dict(target_mode=2, dipole_species_pairs="symmetric",
                 gap_site_channels=3, gap_site_lmax=1, gap_cross_channels=2, gap_cross_lmax=1)
 
 
@@ -673,7 +495,7 @@ def test_site_models_column_count_and_exact_recovery(tmp_path):
 
 def test_site_models_3b_alone_dipole_runs_and_record(tmp_path):
     with _chdir(tmp_path):
-        m = gap_dipole.fit_gap_dipole(_cfg(**CHEB_PAIRS, gap_site_models=["3b"],
+        m = gap_dipole.fit_gap_dipole(_cfg(gap_site_models=["3b"],
                                            gap_cross_channels=2, gap_cross_lmax=2,
                                            gap_sparse_per_species=6))
         rec = json.load(open(sorted(__import__("glob").glob("GAP/*.json"))[-1]))
@@ -684,27 +506,11 @@ def test_site_models_3b_alone_dipole_runs_and_record(tmp_path):
     assert isinstance(us, float) and us > 0
 
 
-def test_unit_vector_geometry_used_by_fit_and_predict():
-    """dipole_unit_vector: the fit's design matrix (V from data.assemble_data_dict) and predict (_v_atoms / gap_gpu)
-    must use the same bond geometry. 2026-10-28: the fit path once ignored the flag → 900 % test RRMSE."""
-    import tempfile
-    frames = read(WATER_XYZ, index="0:6")
-    tmp = os.path.join(tempfile.mkdtemp(), "six.xyz"); write(tmp, frames)
-    kw = dict(data_path=tmp, total_N=None, target_mode=2, dipole_channels=3, dipole_radial="chebyshev",
-              dipole_species_pairs="symmetric", gap_sparse_per_species=8, gap_sigma=0.1)
-    unit = gap_dipole.fit_gap_dipole(_cfg(dipole_unit_vector=True, **kw)); plain = gap_dipole.fit_gap_dipole(_cfg(dipole_unit_vector=False, **kw))
-    np.testing.assert_allclose(unit.train_pred, gap_dipole.predict(unit, frames), rtol=1e-6, atol=1e-6)   # fit == predict
-    assert np.abs(unit.train_pred - plain.train_pred).max() > 1e-3                                       # and the flag acts
-
-
-
-
 @pytest.mark.parametrize("kw", [
-    {},                                                                  # soap, screened, no pair columns
-    dict(**CHEB_PAIRS, gap_site_models=["soap", "2b"], gap_model_delta={"soap": 1.0, "2b": 0.1},
-         gap_cross_channels=2, gap_extra_rcut=4.5, dipole_unit_vector=True),
+    dict(dipole_species_pairs="off"),
+    dict(gap_site_models=["soap", "2b"], gap_model_delta={"soap": 1.0, "2b": 0.1}),
     dict(**POL_KW, gap_site_models=["3b", "soap"], gap_cross_channels=2, gap_sparse_per_species=6),
-], ids=["soap", "soap+2b+extra", "pol-3b+soap"])
+], ids=["soap", "soap+2b", "pol-3b+soap"])
 def test_gap_model_text_roundtrip(tmp_path, kw):
     """gap_io.save_gap_model → load_gap_model reproduces predict, and the files
     follow the TurboGAP layout (sparseX one value per line, K alphas per line)."""
@@ -714,7 +520,7 @@ def test_gap_model_text_roundtrip(tmp_path, kw):
         save_gap_model(m, "run/gap_files/w.gap")
     frames = read(WATER_XYZ, index="3:5")
     m2 = load_gap_model(str(tmp_path / "run/gap_files/w.gap"))
-    np.testing.assert_allclose(gap_dipole._predict_numpy(m2, frames), gap_dipole._predict_numpy(m, frames),
+    np.testing.assert_allclose(gap_dipole.predict(m2, frames), gap_dipole.predict(m, frames),
                                rtol=1e-9, atol=1e-12)
     assert m2.cfg.gap_site_models == m.cfg.gap_site_models
     name = m.cfg.gap_site_models[0]
@@ -730,15 +536,31 @@ def test_bond_site_model_fit_predict_save_load(tmp_path, monkeypatch):
     from gap_io import save_gap_model, load_gap_model
     monkeypatch.chdir(tmp_path)
     for mode, K in ((1, 1), (2, 2)):
-        cfg = _cfg(**CHEB_PAIRS, target_mode=mode, gap_site_models=["soap", "bond"], gap_bond_rcut=4.5,
+        cfg = _cfg(target_mode=mode, gap_site_models=["soap", "bond"], gap_bond_rcut=4.5,
                    gap_sparse_per_species={"soap": 5, "bond": 7}, gap_sigma=1e-2)
         m = gap_dipole.fit_gap_dipole(cfg)
         T = cfg.num_types
         assert [a.size for a in m.site_alpha["bond"]] == [7 * K] * (T * T)
         frames = read(WATER_XYZ, index=":")
         frames = [frames[k] for k in cfg.indices]
-        P = gap_dipole._predict_numpy(m, frames)
+        P = gap_dipole.predict(m, frames)
         assert np.allclose(P, m.train_pred, atol=1e-8)
         save_gap_model(m, str(tmp_path / f"g{mode}" / "gap_files" / "m.gap"))
         m2 = load_gap_model(str(tmp_path / f"g{mode}" / "gap_files" / "m.gap"))
-        assert np.allclose(gap_dipole._predict_numpy(m2, frames), P, atol=1e-6 * np.abs(P).max())
+        assert np.allclose(gap_dipole.predict(m2, frames), P, atol=1e-6 * np.abs(P).max())
+
+
+def test_sparse_selection(tmp_path):
+    """CUR picks M distinct rows (all of them when there are fewer than M); the fit runs
+    with either method."""
+    rng = np.random.default_rng(0)
+    D = rng.normal(size=(200, 6)); D /= np.linalg.norm(D, axis=1, keepdims=True)
+    idx = gap_dipole._cur(D, 5, np.random.default_rng(1))
+    assert len(idx) == len(set(idx)) == 5
+    assert len(gap_dipole._cur(D[:3], 5, np.random.default_rng(1))) == 3          # fewer rows than M
+    with _chdir(tmp_path):
+        for method in ("cur", "fps"):
+            m = gap_dipole.fit_gap_dipole(_cfg(gap_sparse_method=method, gap_sparse_per_species=10))
+            assert [len(s) for s in m.sparse_desc] == [10, 10]
+    with pytest.raises(ValueError, match="gap_sparse_method"):
+        gap_dipole._validate(_cfg(gap_sparse_method="random"))

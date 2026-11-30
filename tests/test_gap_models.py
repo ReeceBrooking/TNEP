@@ -8,14 +8,13 @@ import numpy as np
 from ase.io import read
 from ase.neighborlist import neighbor_list
 import gap_models as gm
-from test_gap_dipole import _cfg
+from test_gap_dipole import _cfg, _radial
 
 WATER = os.path.join(ROOT, "datasets", "train_waterbulk.xyz")
 
 
 def _setup(**kw):
-    cfg = _cfg(dipole_radial="chebyshev", dipole_cutoff="cosine2", dipole_channels=3,
-               dipole_species_pairs="symmetric", gap_site_channels=3, gap_site_lmax=2, **kw)
+    cfg = _cfg(dipole_species_pairs="symmetric", gap_site_channels=3, gap_site_lmax=2, **kw)
     cfg.types, cfg.num_types = [8, 1], 2
     at = read(WATER, index="1")
     return cfg, at, np.array([0 if z == 8 else 1 for z in at.numbers])
@@ -45,9 +44,7 @@ def test_two_body_descriptor_matches_hand_sum_and_is_normalised():
     rc, C = float(cfg.rcut_hard), 3
     i, j, d = neighbor_list("ijd", at, rc)
     keep = i != j; i, j, d = i[keep], j[keep], d[keep]
-    x = 2.0 * d / rc - 1.0
-    fc = ((1.0 + np.cos(np.pi * d / rc)) / 2.0) ** 2
-    R = np.stack([np.ones_like(x), x, 2 * x * x - 1], 1) * fc[:, None]
+    R = _radial(d, rc, C)
     ref = np.zeros((96, 2, C)); np.add.at(ref, (i, ti[j]), R)
     ref = ref.reshape(96, -1); ref /= np.linalg.norm(ref, axis=1, keepdims=True)
     assert np.allclose(q, ref, atol=1e-6)
@@ -60,11 +57,10 @@ def test_three_body_descriptor_matches_triplet_loop_and_symmetries():
     assert np.allclose(np.linalg.norm(q, axis=1), 1.0)
     # explicit triplet loop for one atom
     rc, C, L = float(cfg.rcut_hard), 3, 2
-    i, j, D = neighbor_list("ijD", at, rc); keep = i != j; i, j, D = i[keep], j[keep], -D[keep]
+    i, j, D = neighbor_list("ijD", at, rc); keep = i != j; i, j, D = i[keep], j[keep], D[keep]
     a = 5; sel = i == a; js, ds = j[sel], D[sel]
-    r = np.linalg.norm(ds, axis=1); x = 2 * r / rc - 1
-    fc = ((1 + np.cos(np.pi * r / rc)) / 2) ** 2
-    R = np.stack([np.ones_like(x), x, 2 * x * x - 1], 1) * fc[:, None]
+    r = np.linalg.norm(ds, axis=1)
+    R = _radial(r, rc, C)
     pidx = np.array([[0, 1], [1, 2]])
     ref = np.zeros((3, C, C, L + 1))
     for p in range(len(js)):
@@ -84,15 +80,17 @@ def test_three_body_descriptor_matches_triplet_loop_and_symmetries():
                        gm.two_body_descriptor(at, ti, cfg), atol=1e-6)
 
 
-def test_angular_cross_tensor_l0_equals_existing_cross_group_and_is_covariant():
+def test_angular_cross_tensor_l0_equals_cross_group_of_full_vectors_and_is_covariant():
     import gap_dipole
     cfg, at, ti = _setup(target_mode=2, gap_cross_channels=2, gap_cross_lmax=0)
     W = gm.angular_cross_tensor(at, ti, cfg)                 # [N, 6, K1(K1+1)/2]
-    X = gap_dipole._cross_group(gap_dipole._cross_vectors(at, ti, cfg))   # sym(v⊗v), traceless
-    # v⊗v = Σ_{j,k} d_j d_k (INCLUDING j = k); the l=0 angular kernel excludes
-    # j = k, so add the bond-axis part back: Σ_j R_a R_b (d_j d_jᵀ)_traceless.
+    # The 3b kernel keeps the FULL bond vector d. With v = Σ_j R d_j, v⊗v = Σ_{j,k} d_j d_k
+    # (INCLUDING j = k); the l=0 angular kernel excludes j = k, so add the bond-axis part
+    # back: Σ_j R_a R_b (d_j d_jᵀ)_traceless.
     i, j, d, R = gm._site_pairs(at, cfg, 2)
     tj = ti[j]; Rp = np.zeros((len(R), 2, 2)); Rp[np.arange(len(R)), :, tj] = R; Rp = Rp.reshape(len(R), -1)
+    v = np.zeros((len(at), 3, Rp.shape[1])); np.add.at(v, i, d[:, :, None] * Rp[:, None, :])
+    X = gap_dipole._cross_group(v)                                        # sym(v⊗v), traceless
     au, bu = np.triu_indices(Rp.shape[1])
     dd = d[:, :, None] * d[:, None, :]; tr = np.trace(dd, axis1=1, axis2=2) / 3
     for k in range(3): dd[:, k, k] -= tr
@@ -134,3 +132,15 @@ def test_no_triplets_gives_zero_angular_outputs():
     assert w.shape == (2, 3, 16 * 1) and not w.any()
     q2 = gm.two_body_descriptor(at, ti, cfg)
     assert np.isfinite(q2).all() and np.allclose(np.linalg.norm(q2, axis=1), 1.0)
+
+
+def test_frames_without_pairs_or_triplets_give_empty_bond_entities():
+    """An isolated atom has no bonds and a dimer no triplets: the bond model must return
+    correctly shaped empty / zero arrays, not fail."""
+    from ase import Atoms
+    cfg, _, _ = _setup(gap_bond_rcut=4.0)
+    for at, ti, n in ((Atoms("O", positions=[[5.0] * 3], cell=[20.0] * 3, pbc=True), np.array([0]), 0),
+                      (Atoms("OH", positions=[[5.0] * 3, [5.97, 5.0, 5.0]], cell=[20.0] * 3, pbc=True), np.array([0, 1]), 2)):
+        (b, qi, qj), ty, geo = gm.bond_entities(at, ti, np.eye(len(at)), cfg)
+        assert b.shape == (n, 4 * 4 * 2 * 3) and ty.shape == (n,) and geo.shape == (n, 3, 1) and not b.any()
+        assert gm.two_body_descriptor(at, ti, cfg).shape == (len(at), 2 * 3)

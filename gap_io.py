@@ -8,7 +8,7 @@ import numpy as np
 
 
 def _serialize_config(cfg) -> dict:
-    """TNEPconfig → JSON-serialisable dict. Walks __annotations__ (not just
+    """Config → JSON-serialisable dict. Walks __annotations__ (not just
     vars(cfg)) so fields left at the class default are captured — else a restore
     would pick up the current class default and mismatch the saved μ.
     """
@@ -47,11 +47,9 @@ _SOAP_PER_SPECIES = ("atom_sigma_r", "atom_sigma_t", "atom_sigma_r_scaling",
                      "atom_sigma_t_scaling", "amplitude_scaling", "central_weight")
 # tensor_readout keyword → GAPconfig field (drives save AND load).
 _READOUT_KEYS = {
-    "rcut": "rcut_hard", "n_channels": "dipole_channels", "radial": "dipole_radial",
-    "radial_zeta": "dipole_zeta", "gauss_sigma_scale": "dipole_gauss_sigma_scale",
+    "rcut": "rcut_hard", "n_channels": "dipole_channels",
     "cutoff_function": "dipole_cutoff", "species_pairs": "dipole_species_pairs",
-    "unit_vector": "dipole_unit_vector", "cross_channels": "gap_cross_channels",
-    "cross_l_max": "gap_cross_lmax"}
+    "cross_channels": "gap_cross_channels", "cross_l_max": "gap_cross_lmax"}
 
 
 def _gap_value(v) -> str:
@@ -91,18 +89,18 @@ def save_gap_model(model, path: str) -> None:
 
     `path` is the .gap file, conventionally <run>/gap_files/<name>.gap. It holds one
     `tensor_readout` block (readout constants), then per site model and central
-    species a `soap_turbo` / `site_2b` / `site_3b` block, then the gap_extra_rcut
-    SOAP scale as a second run of soap_turbo blocks. Each block names two files
+    species a `soap_turbo` / `site_2b` / `site_3b` block (one `site_bond` block per
+    bond type for the bond model). Each block names two files
     written next to the .gap, relative to its PARENT directory (TurboGAP's run dir):
       desc_sparse   [M_t, Q] unit-norm sparse descriptors, QUIP sparseX layout
                     (one value per line, point-major)
       alphas_sparse [M_t, K] coefficients, one sparse point per line
     `delta` is the block's full amplitude (gap_delta_soap × gap_model_delta)."""
     from ase.data import chemical_symbols
-    from TNEPconfig import resolved_dipole_cutoff
+    from gap_config import resolved_dipole_cutoff
     cfg = model.cfg
-    if bool(getattr(cfg, "dipole_field", False)):
-        raise NotImplementedError("dipole_field (Ewald field channel) has no .gap representation")
+    if "bond" in cfg.gap_site_models and "soap" not in cfg.gap_site_models:
+        raise NotImplementedError("a bond model without a soap block has nowhere to store the SOAP hyperparameters")
     folder = os.path.dirname(os.path.abspath(path))
     os.makedirs(folder, exist_ok=True)
     stem = os.path.splitext(os.path.basename(path))[0]
@@ -135,6 +133,8 @@ def save_gap_model(model, path: str) -> None:
         "target": "dipole" if int(cfg.target_mode) == 1 else "polarizability",
         "species": sym,
         **{k: getattr(cfg, f) for k, f in _READOUT_KEYS.items()},
+        # fixed choices of the readout, written so that a reader can refuse anything else
+        "radial": "chebyshev_warped", "unit_vector": True,
         "cutoff_function": resolved_dipole_cutoff(cfg)})]
     d_soap = float(cfg.gap_delta_soap)
     for m in cfg.gap_site_models:
@@ -151,11 +151,6 @@ def save_gap_model(model, path: str) -> None:
                 "species": sym, "central_species": t + 1, "n_channels": cfg.gap_site_channels,
                 **({"l_max": cfg.gap_site_lmax} if m == "3b" else {}),
                 "zeta": model.xi, "delta": delta, **f}))
-    if model.sparse_desc2 is not None:
-        for t in range(T):
-            blocks.append(soap(cfg.gap_extra_rcut, t, d_soap,
-                               files("soap2", t, model.sparse_desc2[t], model.alpha2[t])))
-
     with open(path, "w") as fh:
         for kind, fields in blocks:
             fh.write(f"gap_beg {kind}\n"
@@ -171,7 +166,7 @@ def load_gap_model(path: str):
     from ase.data import atomic_numbers
     from DescriptorBuilder import make_descriptor_builder
     from gap_config import GAPconfig
-    from gap_dipole import GapDipoleModel, _extra_scale_builder
+    from gap_dipole import GapDipoleModel
     root = os.path.dirname(os.path.dirname(os.path.abspath(path)))
     blocks = []
     with open(path) as fh:
@@ -192,14 +187,11 @@ def load_gap_model(path: str):
     cfg.target_mode = 1 if ro["target"] == "dipole" else 2
     cfg.types = [atomic_numbers[s] for s in as_list(ro["species"])]
     cfg.num_types = T = len(cfg.types)
-    cfg.dipole_field = False
 
-    # blocks come model by model, one per species; a second soap_turbo run is the extra scale
+    # blocks come model by model, one per species (bond: one per bond type)
     sparse, alpha, head = {}, {}, {}
     for kind, b in blocks[1:]:
         m = "soap" if kind == "soap_turbo" else kind[len("site_"):]
-        if m == "soap" and len(sparse.get("soap", [])) == T:
-            m = "soap2"
         a = np.loadtxt(os.path.join(root, b["alphas_sparse"]), ndmin=2)
         sparse.setdefault(m, []).append(
             np.loadtxt(os.path.join(root, b["desc_sparse"])).reshape(len(a), -1))
@@ -222,14 +214,11 @@ def load_gap_model(path: str):
         if m in head:
             cfg.gap_site_channels = head[m]["n_channels"]
             cfg.gap_site_lmax = head[m].get("l_max", cfg.gap_site_lmax)
-    sparse2, alpha2, head2 = sparse.pop("soap2", None), alpha.pop("soap2", None), head.pop("soap2", None)
-    cfg.gap_extra_rcut = first(head2["rcut"]) if head2 else None
     cfg.gap_site_models = list(sparse)
     cfg.gap_kernel_power = xi = int(blocks[1][1]["zeta"])
     # only the products δ_soap·δ_m enter the forward pass
-    cfg.gap_delta_soap = float((head2 or b or {"delta": 1.0})["delta"])
+    cfg.gap_delta_soap = float((b or {"delta": 1.0})["delta"])
     cfg.gap_model_delta = {m: h["delta"] / cfg.gap_delta_soap for m, h in head.items()}
 
     return GapDipoleModel(
-        cfg=cfg, builder=make_descriptor_builder(cfg), site_sparse=sparse, site_alpha=alpha, xi=xi,
-        builder2=_extra_scale_builder(cfg) if head2 else None, sparse_desc2=sparse2, alpha2=alpha2)
+        cfg=cfg, builder=make_descriptor_builder(cfg), site_sparse=sparse, site_alpha=alpha, xi=xi)

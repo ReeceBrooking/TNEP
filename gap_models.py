@@ -15,13 +15,11 @@ import numpy as np
 from ase import Atoms
 
 import data as tnep_data
-from gap_config import GAPconfig
-from TNEPconfig import resolved_dipole_cutoff, resolved_dipole_rc
+from gap_config import GAPconfig, pair_columns, resolved_dipole_cutoff
 
 
 def pair_index(T: int) -> np.ndarray:
-    """[T, T] symmetric packing t ≤ t′ → slot: (0,0)=0, (0,1)=1, … (same
-    convention as TNEP._pair_idx "symmetric")."""
+    """[T, T] symmetric packing t ≤ t′ → slot: (0,0)=0, (0,1)=1, …"""
     idx = np.zeros((T, T), dtype=np.int64)
     p = 0
     for t in range(T):
@@ -29,13 +27,6 @@ def pair_index(T: int) -> np.ndarray:
             idx[t, t2] = idx[t2, t] = p
             p += 1
     return idx
-
-
-def pair_columns(cfg: GAPconfig) -> bool:
-    """True when the neighbor-type axis becomes design columns (dipole_species_pairs
-    not "off"/False) — THE one definition of T′ for descriptors, kernels and bond basis."""
-    sp = cfg.dipole_species_pairs
-    return not (sp == "off" or sp is False)
 
 
 def legendre(cos: np.ndarray, lmax: int) -> np.ndarray:
@@ -49,13 +40,11 @@ def legendre(cos: np.ndarray, lmax: int) -> np.ndarray:
 def _site_pairs(atoms: Atoms, cfg: GAPconfig, C: int, rc: float | None = None):
     """(i, j, d [P,3], R [P,C]) over image pairs within the readout cutoff (or rc), R = the
     readout's radial family for C channels (data._radial_weights)."""
-    rc = resolved_dipole_rc(cfg) if rc is None else rc
+    rc = float(cfg.rcut_hard) if rc is None else rc
     i, j, D = tnep_data._neighbor_pairs(atoms, rc)
     keep = i != j
-    i, j, d = i[keep], j[keep], -D[keep].astype(np.float64)
-    R = tnep_data._radial_weights(np.linalg.norm(d, axis=1), rc, C, str(cfg.dipole_radial),
-                                  float(cfg.dipole_zeta), resolved_dipole_cutoff(cfg),
-                                  float(cfg.dipole_gauss_sigma_scale))
+    i, j, d = i[keep], j[keep], D[keep].astype(np.float64)     # d = r_j − r_i
+    R = tnep_data._radial_weights(np.linalg.norm(d, axis=1), rc, C, resolved_dipole_cutoff(cfg))
     return i, j, d, R
 
 
@@ -111,7 +100,7 @@ def _species_resolved(R: np.ndarray, tj: np.ndarray, T: int, pair: bool) -> np.n
     if not pair:
         return R
     Rp = np.zeros((len(R), R.shape[1], T)); Rp[np.arange(len(R)), :, tj] = R
-    return Rp.reshape(len(R), -1)
+    return Rp.reshape(len(R), R.shape[1] * T)          # explicit width: there may be no pairs
 
 
 def three_body_descriptor(atoms: Atoms, ti: np.ndarray, cfg: GAPconfig) -> np.ndarray:
@@ -192,11 +181,12 @@ def bond_entities(atoms: Atoms, ti: np.ndarray, soap: np.ndarray, cfg: GAPconfig
     rc, C, L, T = float(cfg.gap_bond_rcut), BOND_CHANNELS, BOND_LMAX, int(cfg.num_types)
     pair, ti = pair_columns(cfg), np.asarray(ti)
     i, j, d, R, P, K, Pl, _, _ = _angular_triplets(atoms, cfg, C, L, rc)
-    w = (_species_resolved(R, ti[j], T, pair)[K][:, :, None] * Pl[:, None, :]).reshape(len(P), -1)
+    Rs = _species_resolved(R, ti[j], T, pair)
+    w = (Rs[K][:, :, None] * Pl[:, None, :]).reshape(len(P), Rs.shape[1] * (L + 1))   # explicit width: a frame can have no triplets
     A = np.zeros((len(i), w.shape[1]))
     if len(P):                                                            # P is sorted: segment sums per bond
         s = np.flatnonzero(np.r_[True, P[1:] != P[:-1]]); A[P[s]] = np.add.reduceat(w, s)
-    b = _normalise((R[:, :, None] * A[:, None, :]).reshape(len(i), -1)).astype(np.float32)
+    b = _normalise((R[:, :, None] * A[:, None, :]).reshape(len(i), C * A.shape[1])).astype(np.float32)
     r = np.linalg.norm(d, axis=1); fc = ((1.0 + np.cos(np.pi * r / rc)) / 2.0) ** 2
     if int(cfg.target_mode) == 2:
         u = d / r[:, None]
