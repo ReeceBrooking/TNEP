@@ -177,7 +177,7 @@ def bond_entities(atoms: Atoms, ti: np.ndarray, soap: np.ndarray, cfg: GAPconfig
         k(ij, m) = (b̂_ij·b̂_m)^ξ (q̂_i·q̂_m^i)^ξ (q̂_j·q̂_m^j)^ξ,
         b_ij[a, (b,t′), l] = R_a(r_ij) · Σ_{k≠j} R_b(r_ik) P_l(cos θ_jik)   (unit rows)
     types: centre species (× neighbour species under pair columns), one sparse set each.
-    geometry: f_c(r_ij)·d_ij (dipole, K = 1); f_c·{I, û û − I/3} Voigt (polarisability, K = 2)."""
+    geometry (unit bond vector û): f_c(r_ij)·û_ij (dipole, K = 1); f_c·{I, û û − I/3} Voigt (polarisability, K = 2)."""
     rc, C, L, T = float(cfg.gap_bond_rcut), BOND_CHANNELS, BOND_LMAX, int(cfg.num_types)
     pair, ti = pair_columns(cfg), np.asarray(ti)
     i, j, d, R, P, K, Pl, _, _ = _angular_triplets(atoms, cfg, C, L, rc)
@@ -188,12 +188,12 @@ def bond_entities(atoms: Atoms, ti: np.ndarray, soap: np.ndarray, cfg: GAPconfig
         s = np.flatnonzero(np.r_[True, P[1:] != P[:-1]]); A[P[s]] = np.add.reduceat(w, s)
     b = _normalise((R[:, :, None] * A[:, None, :]).reshape(len(i), C * A.shape[1])).astype(np.float32)
     r = np.linalg.norm(d, axis=1); fc = ((1.0 + np.cos(np.pi * r / rc)) / 2.0) ** 2
+    u = d / r[:, None]
     if int(cfg.target_mode) == 2:
-        u = d / r[:, None]
         tl = np.stack([u[:, 0] ** 2 - 1 / 3, u[:, 1] ** 2 - 1 / 3, u[:, 2] ** 2 - 1 / 3,
                        u[:, 0] * u[:, 1], u[:, 1] * u[:, 2], u[:, 2] * u[:, 0]], 1)
         iso = np.broadcast_to(np.array([1.0, 1, 1, 0, 0, 0]), tl.shape)
         geo = fc[:, None, None] * np.stack([iso, tl], -1)
     else:
-        geo = (fc[:, None] * d)[:, :, None]
+        geo = (fc[:, None] * u)[:, :, None]
     return (b, Rows(soap, i), Rows(soap, j)), ti[i] * (T if pair else 1) + (ti[j] if pair else 0), geo

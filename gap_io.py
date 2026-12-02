@@ -98,6 +98,7 @@ def save_gap_model(model, path: str) -> None:
     `delta` is the block's full amplitude (gap_delta_soap × gap_model_delta)."""
     from ase.data import chemical_symbols
     from gap_config import resolved_dipole_cutoff
+    from gap_models import BOND_CHANNELS
     cfg = model.cfg
     if "bond" in cfg.gap_site_models and "soap" not in cfg.gap_site_models:
         raise NotImplementedError("a bond model without a soap block has nowhere to store the SOAP hyperparameters")
@@ -135,7 +136,9 @@ def save_gap_model(model, path: str) -> None:
         **{k: getattr(cfg, f) for k, f in _READOUT_KEYS.items()},
         # fixed choices of the readout, written so that a reader can refuse anything else
         "radial": "chebyshev_warped", "unit_vector": True,
-        "cutoff_function": resolved_dipole_cutoff(cfg)})]
+        "cutoff_function": resolved_dipole_cutoff(cfg),
+        # radial channels of the bond descriptor: TurboGAP reads them from the file
+        **({"bond_channels": BOND_CHANNELS} if "bond" in cfg.gap_site_models else {})})]
     d_soap = float(cfg.gap_delta_soap)
     for m in cfg.gap_site_models:
         delta = d_soap * float(cfg.gap_model_delta[m])

@@ -85,7 +85,7 @@ class GAPconfig:
     gap_model_delta: dict = {"soap": 1.0, "2b": 1.0, "3b": 1.0, "bond": 1.0}
     # "bond" site model (gap_models.bond_entities): one kernel entity per ordered pair
     # within gap_bond_rcut, kernel = bond descriptor × SOAP_i × SOAP_j (two-ended),
-    # geometry f_c(r)·d_ij (dipole) or f_c·{I, ûû − I/3} (polarisability). Long cutoff
+    # geometry f_c(r)·û_ij (dipole) or f_c·{I, ûû − I/3} (polarisability). Long cutoff
     # (5.5–6.5 Å) at ~500 sparse points per species pair.
     gap_bond_rcut: float = 6.5
     # Radial channels C and Legendre order L of the 2b/3b DESCRIPTORS (the

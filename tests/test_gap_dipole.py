@@ -564,3 +564,21 @@ def test_sparse_selection(tmp_path):
             assert [len(s) for s in m.sparse_desc] == [10, 10]
     with pytest.raises(ValueError, match="gap_sparse_method"):
         gap_dipole._validate(_cfg(gap_sparse_method="random"))
+
+
+def test_soap_does_not_depend_on_the_descriptor_built_before_it():
+    """soap_turbo keeps its radial basis between calls and rebuilds it only when n_max
+    changes; DescriptorBuilder forces the rebuild when the setting changes. Without it
+    the rcut 4.0 vectors built right after rcut 3.5 use the rcut 3.5 basis."""
+    from DescriptorBuilder import make_descriptor_builder
+    at = [read(WATER_XYZ, index="0")]
+
+    def soap(rcut, alpha_max=4):
+        cfg = _cfg(); cfg.types, cfg.num_types = [8, 1], 2
+        cfg.rcut_hard, cfg.rcut_soft, cfg.alpha_max = rcut, rcut - 0.5, alpha_max
+        return make_descriptor_builder(cfg).build_descriptors_flat(at, calc_gradients=False)[0][0]
+
+    soap(3.5)
+    after_other_rcut = soap(4.0)
+    soap(4.0, alpha_max=5)                       # another n_max: soap_turbo itself rebuilds
+    np.testing.assert_allclose(after_other_rcut, soap(4.0), atol=1e-7)

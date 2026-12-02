@@ -12,6 +12,11 @@ from ase import Atoms
 
 # Per-thread quippy Descriptor cache: .calc() is not thread-safe on a shared object.
 _thread_local = threading.local()
+# soap_turbo keeps its radial basis (W, S) between calls and rebuilds it only when
+# n_max changes (soap_turbo.f90, recompute_basis), so a second setting with the same
+# alpha_max but another rcut or sigma would silently reuse the first one's basis.
+# _basis_owner is the setting the saved basis belongs to; see build_descriptors_flat.
+_basis_owner = None
 
 
 def _allocated_cpus() -> int:
@@ -92,12 +97,19 @@ class DescriptorBuilder:
             + f" central_weight={per_species(cfg.central_weight)}"
         )
         self._soap_strings = tuple(base + f" central_index={k + 1}" for k in range(cfg.num_types))
+        # the same setting with one more radial function: evaluating it forces the rebuild
+        self._reset_string = base.replace(f" alpha_max={per_species(cfg.alpha_max)}",
+                                          f" alpha_max={per_species(cfg.alpha_max + 1)}") + " central_index=1"
         self._num_workers = _allocated_cpus()
 
     def build_descriptors_flat(self, dataset: list[Atoms], calc_gradients: bool = True) -> list[tuple]:
         """Per structure (descriptors [N, Q], grad_values [P, 3, Q], pair_atom [P],
         pair_gidx [P]): grad_values[p] = ∂q_{pair_atom[p]} / ∂r_{pair_gidx[p]}.
         calc_gradients=False skips the dominant cost and gives P = 0."""
+        global _basis_owner
+        if dataset and _basis_owner != self._soap_strings:
+            _calc(dataset[0], (self._reset_string,), False)
+            _basis_owner = self._soap_strings
         work = lambda s: _flat(s, self._soap_strings, calc_gradients)
         if self._num_workers <= 1:
             return [work(s) for s in dataset]
